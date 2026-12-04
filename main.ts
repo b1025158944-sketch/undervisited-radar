@@ -1,321 +1,291 @@
-// Undervisited Radar: rank the Roblox games most likely to break out.
+// Undervisited Radar — rank the next Roblox breakout.
 //
-// Reads one snapshot from /input/<id>.in (or $MAKEFUN_INPUT_DIR) and writes
-// {"ranked": [...]} to /output/<id>.out (or $MAKEFUN_OUTPUT_DIR).
-// Node 22, standard library only, no network, deterministic.
+// Reads one snapshot of Roblox game records from /input/<id>.in and writes
+// {"ranked": [...]} to /output/<id>.out: the eligible games (under 25,000
+// total visits) most likely to pass 100,000 visits within the next 30 days,
+// likeliest first, at most 10 of them.
 //
-// Model: a logistic forecaster fitted on the 12 public practice snapshots.
-// For each eligible game (visits < 25,000) it scores the chance of reaching
-// 100,000 visits within 30 days from:
-//   - sustained daily-visits growth (Theil-Sen slope of log daily visits,
-//     and the slower of the full-window and recent-window slopes, so a
-//     one-day spike that fades does not count as growth),
-//   - the projected 30-day total if that growth kept compounding,
-//   - staying power: favorites/visits and average session length,
-//   - consistency: how often daily visits rose day over day,
-//   - age (games 60+ days old never broke out in the practice set),
-//   - the week's platform drift, measured on the established games
-//     (visits >= 25,000): their median week-over-week ratio and the share
-//     still rising. When the platform is shrinking, almost nothing is
-//     rising and almost no game is a sustained grower, the answer is the
-//     empty list: on a week where nothing breaks out only an empty list
-//     scores.
-// The list length adapts to the week: it is the expected number of
-// breakouts (the sum of the per-game probabilities), capped at 10, so a
-// quiet week emits a short list and a viral week a full one.
+// How it decides, in outline:
+//
+//   1. For every eligible game it estimates a breakout probability with a
+//      logistic model fitted on the 12 public practice snapshots. The
+//      inputs are the game's own history, not its name or creator:
+//      a spike-robust growth slope, how far a capped projection of that
+//      growth reaches toward 100,000 visits, the favorites share and the
+//      session length as staying power, how steadily daily visits climb,
+//      and the game's age. Short histories are shrunk hard toward a
+//      typical launch slope, because two days of data cannot carry a
+//      30-day forecast.
+//   2. The week's platform drift, measured on the established games
+//      (25,000+ visits, never themselves picked), shifts every game's
+//      odds: a rising platform lifts short-history launches too.
+//   3. On a dead week the answer is empty. When the established games
+//      are shrinking (median week-over-week under 0.90, under a fifth
+//      still rising) and almost no game is a sustained grower, nothing
+//      broke out in the practice set, and on such a week only an empty
+//      list scores.
+//   4. The list length follows the week: the expected number of
+//      breakouts (the probabilities added up, scaled to correct the
+//      model's under-count), capped at 10, and nothing below a 0.08
+//      probability is picked. Extra picks past the real breakouts only
+//      dilute the score, so the list stops where the odds run out.
+//
+// Plain TypeScript, standard library only, no network, deterministic:
+// the same input always produces the same bytes.
 
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { readFileSync, writeFileSync, readdirSync, existsSync, mkdirSync } from "node:fs";
+import { join, basename } from "node:path";
 
-type Game = {
+const BREAKOUT_VISITS = 100_000;
+const ELIGIBLE_VISITS = 25_000;
+const MAX_PICKS = 10;
+const PICK_FLOOR = 0.08;
+const EXPECTED_COUNT_SCALE = 1.5;
+
+// A growth slope no game can sustain for 30 days; projections cap there.
+const PROJECTION_SLOPE_CAP = 0.15;
+// Short-history slopes are shrunk toward this typical launch rate, with
+// this much prior weight, before they are trusted.
+const SHRINK_PRIOR = 0.08;
+const SHRINK_WEIGHT = 6;
+
+// Dead-week gate, measured on the established games.
+const DEAD_MEDIAN_WOW = 0.9;
+const DEAD_RISING_SHARE = 0.21;
+const DEAD_SUSTAINED_MAX = 3;
+
+// Logistic model fitted on the 12 practice snapshots (3 quiet, 3 normal,
+// 3 viral, 3 no-breakout weeks). Each feature is standardised with the
+// mean and sd from that fit before its weight is applied.
+interface ModelFeature {
+  weight: number;
+  mean: number;
+  sd: number;
+}
+const MODEL: { intercept: number; features: ModelFeature[] } = {
+  intercept: -6.1283,
+  features: [
+    { weight: 0.1723, mean: 0.0157, sd: 0.0752 }, // shrunk sustained slope
+    { weight: 1.3763, mean: -1.9031, sd: 1.2148 }, // log projected reach vs 100k
+    { weight: 0.5774, mean: -2.9893, sd: 0.5263 }, // log favorites share
+    { weight: 0.3974, mean: 2.4598, sd: 0.62 }, // log avg session minutes
+    { weight: 0.236, mean: 0.4098, sd: 0.1736 }, // day-over-day up fraction
+    { weight: -0.3057, mean: 3.5723, sd: 1.5816 }, // log days since release
+    { weight: -1.1048, mean: 0.3749, sd: 0.4841 }, // 60+ days old
+    { weight: -0.3795, mean: 0.1474, sd: 0.7164 }, // log last-day spike ratio
+    { weight: 0.2964, mean: 1.0061, sd: 0.1383 }, // platform median week-over-week
+    { weight: 0.2594, mean: 0.4766, sd: 0.2846 }, // platform share still rising
+    { weight: 0.009, mean: 0.0024, sd: 0.0115 }, // slope x platform drift
+    { weight: 0.2484, mean: -0.0005, sd: 0.0395 }, // short history x platform drift
+  ],
+};
+
+interface Game {
   id: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
   daily_visits: number[];
-};
-
-// --- fitted logistic weights (fit on the 12 public practice snapshots) ---
-// Feature order: lc, favr, sess, sEff, logBase, nz, age60, spike, ratio7,
-// slopeRecent, driftEst, logStrong, cons, s3. Binary features (age60,
-// spike) are used raw; the rest are standardised with MU / SD below.
-const W = [
-  -4.5433, 0.8565, 0.3367, 0.3154, 0.2433, 0.5307, 0.2006, -1.1099, -0.2046,
-  -0.162, -0.1154, 0.0886, 0.4616, 0.2213, -0.0244,
-];
-const MU = [
-  -2.0177, 0.5233, 1.3718, 0.2562, 0.9222, 0.8523, 0.0, 0.0, 1.0823, 0.0256,
-  1.0857, 1.4524, 0.4476, 0.1058,
-];
-const SD = [
-  1.6292, 0.2932, 0.7252, 0.6223, 0.3073, 0.2877, 1.0, 1.0, 1.9301, 1.4161,
-  0.1607, 1.4262, 0.1574, 2.9968,
-];
-
-const PICK_FLOOR = 0.08; // a pick needs at least this probability
-const TARGET = 100000; // breakout threshold on total visits
-const ELIGIBLE_MAX = 25000;
-
-// Upper median (element at index len/2 after sorting), matching the
-// calibration code's Theil-Sen and median-ratio definitions.
-function upperMedian(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  return s[s.length >> 1];
 }
 
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
-
-// Theil-Sen slope: the median pairwise slope, robust to a single spike day.
-function theilSen(xs: number[], ys: number[]): number {
+// Median of the pairwise slopes of (day, log visits): one huge day cannot
+// fake a trend the way a least-squares line would let it.
+function medianSlope(points: Array<[number, number]>): number {
   const slopes: number[] = [];
-  for (let i = 0; i < xs.length; i++) {
-    for (let j = i + 1; j < xs.length; j++) {
-      slopes.push((ys[j] - ys[i]) / (xs[j] - xs[i]));
+  for (let i = 0; i < points.length; i++) {
+    for (let j = i + 1; j < points.length; j++) {
+      slopes.push((points[j][1] - points[i][1]) / (points[j][0] - points[i][0]));
     }
   }
   if (slopes.length === 0) return 0;
-  return upperMedian(slopes);
+  slopes.sort((a, b) => a - b);
+  const mid = Math.floor(slopes.length / 2);
+  return slopes.length % 2 === 1 ? slopes[mid] : (slopes[mid - 1] + slopes[mid]) / 2;
 }
 
-// Sum of daily visits over the next 30 days if daily visits keep growing
-// at rate s from `base` (geometric series; s ~ 0 means flat).
-function growthSum(base: number, s: number): number {
-  if (s <= 0.001) return base * 30;
-  return (base * (Math.pow(1 + s, 30) - 1)) / s;
+function clamp(x: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, x));
 }
 
-type Feats = {
-  x: number[];
-  sEff: number;
-  nz: number;
-  age: number;
-  spike: number;
-};
+// Round halves to even, so list lengths match the fitted model's behaviour
+// at exact .5 boundaries.
+function roundHalfEven(x: number): number {
+  const f = Math.floor(x);
+  const frac = x - f;
+  if (frac < 0.5) return f;
+  if (frac > 0.5) return f + 1;
+  return f % 2 === 0 ? f : f + 1;
+}
 
-function gameFeatures(g: Game): Feats {
-  const dv = g.daily_visits;
-  const n = dv.length;
-  const nzIdx: number[] = [];
-  const nzVal: number[] = [];
+interface WeekDrift {
+  medianWow: number;
+  risingShare: number;
+}
+
+// Week-over-week drift of the established games: the second half of the
+// 14 days against the first half, per game, then the median and the share
+// still rising. Established games never appear in the answer, but they
+// show which way the whole platform is moving.
+function weekDrift(games: Game[]): WeekDrift {
+  const ratios: number[] = [];
+  for (const g of games) {
+    if (g.visits < ELIGIBLE_VISITS) continue;
+    const d = g.daily_visits;
+    const half = Math.floor(d.length / 2);
+    let first = 0;
+    let second = 0;
+    for (let i = 0; i < half; i++) first += d[i];
+    for (let i = half; i < d.length; i++) second += d[i];
+    if (first > 0) ratios.push(second / first);
+  }
+  if (ratios.length === 0) return { medianWow: 1, risingShare: 0 };
+  ratios.sort((a, b) => a - b);
+  const medianWow = ratios[Math.floor(ratios.length / 2)];
+  const risingShare = ratios.filter((r) => r > 1).length / ratios.length;
+  return { medianWow, risingShare };
+}
+
+interface ScoredGame {
+  id: string;
+  probability: number;
+  sustainedSlope: number;
+  nonzeroDays: number;
+}
+
+// Per-game features, in the same order as MODEL.features.
+function scoreGame(g: Game, drift: WeekDrift): ScoredGame {
+  const d = g.daily_visits;
+  const n = d.length;
+  const nonzero: Array<[number, number]> = [];
   for (let i = 0; i < n; i++) {
-    if (dv[i] > 0) {
-      nzIdx.push(i);
-      nzVal.push(dv[i]);
+    if (d[i] > 0) nonzero.push([i, Math.log(d[i])]);
+  }
+  const nz = nonzero.length;
+
+  // Sustained growth: the slower of the whole-window and recent-window
+  // slopes, so a game whose last days are fading is not growing, however
+  // steep its early climb was.
+  const fullSlope = medianSlope(nonzero);
+  const recentSlope = nz >= 4 ? medianSlope(nonzero.slice(-7)) : fullSlope;
+  const sustained = Math.min(fullSlope, recentSlope);
+  // Short histories are shrunk toward a typical launch slope.
+  const shrunk = (nz * sustained + SHRINK_WEIGHT * SHRINK_PRIOR) / (nz + SHRINK_WEIGHT);
+
+  const last = d[n - 1] ?? 0;
+  // Projected 30-day reach: if the (capped) growth kept compounding from
+  // the last day's level, where would the total land against 100,000?
+  const projectedSlope = Math.min(shrunk, PROJECTION_SLOPE_CAP);
+  let projected = g.visits;
+  if (projectedSlope > 0) {
+    let extra = 0;
+    for (let k = 1; k <= 30; k++) {
+      extra += last * Math.exp(Math.min(projectedSlope * k, 12));
     }
+    projected += extra;
   }
-  let slope = 0;
-  let fitLast = 0;
-  if (nzIdx.length >= 2) {
-    const ys = nzVal.map((v) => Math.log(v));
-    slope = theilSen(nzIdx, ys);
-    const inter = median(ys.map((y, k) => y - slope * nzIdx[k]));
-    fitLast = Math.exp(inter + slope * (n - 1));
-  } else if (nzIdx.length === 1) {
-    fitLast = nzVal[0];
-  }
-  // Recent-window slope (last 7 days with data).
-  let slopeRecent = slope;
-  const rzIdx: number[] = [];
-  const rzVal: number[] = [];
-  for (let k = 0; k < nzIdx.length; k++) {
-    if (nzIdx[k] >= n - 7) {
-      rzIdx.push(nzIdx[k]);
-      rzVal.push(nzVal[k]);
-    }
-  }
-  if (rzIdx.length >= 2) {
-    slopeRecent = theilSen(rzIdx, rzVal.map((v) => Math.log(v)));
-  }
-  // Effective growth rate: new launches have too little history to trust a
-  // raw slope, so shrink theirs toward a typical launch rate (and cap it);
-  // established games must be growing both overall and recently.
-  let sEff: number;
-  if (nzIdx.length === 1) {
-    sEff = 0.15;
-  } else if (nzIdx.length <= 3) {
-    sEff = Math.min(0.2 * Math.max(slope, 0) + 0.8 * 0.12, 0.18);
-  } else if (nzIdx.length < 7) {
-    sEff = 0.7 * slope + 0.3 * 0.12;
-  } else {
-    sEff = Math.min(slope, slopeRecent);
-  }
-  sEff = Math.max(-0.02, Math.min(sEff, 0.3));
+  const reach = clamp(Math.log(Math.max(projected, 1) / BREAKOUT_VISITS), -3, 2.5);
 
-  const base = nzIdx.length >= 2 ? fitLast : nzIdx.length === 1 ? nzVal[0] : 0;
-  const proj = g.visits + growthSum(base, sEff);
-  const lc = Math.log(Math.max(proj, 1) / TARGET);
+  const favShare = g.favorites / Math.max(1, g.visits);
+  const fav = Math.log(favShare + 0.005);
+  const session = Math.log(Math.max(g.avg_session_min, 0.5));
 
-  const last7 = dv.slice(-7);
-  const first7 = dv.slice(0, 7);
-  const mean = (xs: number[]) =>
-    xs.length === 0 ? 0 : xs.reduce((a, b) => a + b, 0) / xs.length;
-  const ratio7 = Math.log(
-    Math.max(mean(last7), 1) / Math.max(mean(first7), 1),
-  );
+  let ups = 0;
+  for (let i = 1; i < n; i++) if (d[i] > d[i - 1]) ups++;
+  const upFraction = ups / Math.max(1, n - 1);
 
-  const spike = dv.length > 0 && dv[n - 1] > 2 * Math.max(fitLast, 1) ? 1 : 0;
-  const favr = Math.min(g.favorites / Math.max(g.visits, 1), 0.15);
-  const sess = Math.min(Math.max(g.avg_session_min, 0), 30);
+  // One-day spike: the last day against the mean of the days before it.
+  // A genuine climber's last day is in line with its recent level; a
+  // spike's last day towers over it. The ratio is floored so a game whose
+  // last day is zero still scores a finite feature instead of -Infinity.
+  const tail = d.slice(-7, -1);
+  const tailMean = tail.length > 0 ? tail.reduce((a, b) => a + b, 0) / tail.length : 0;
+  const spike = Math.log(clamp(last / Math.max(1, tailMean), 0.01, 8));
 
-  let cons = 0.5;
-  if (nzVal.length >= 3) {
-    let ups = 0;
-    for (let k = 0; k + 1 < nzVal.length; k++) {
-      if (nzVal[k + 1] > nzVal[k] * 1.02) ups++;
-    }
-    cons = ups / (nzVal.length - 1);
-  }
-  // Last-3-days slope.
-  let s3 = 0;
-  const r3Idx: number[] = [];
-  const r3Val: number[] = [];
-  for (let k = 0; k < nzIdx.length; k++) {
-    if (nzIdx[k] >= n - 3) {
-      r3Idx.push(nzIdx[k]);
-      r3Val.push(nzVal[k]);
-    }
-  }
-  if (r3Idx.length >= 2) {
-    s3 = theilSen(r3Idx, r3Val.map((v) => Math.log(v)));
-  }
+  const driftCentred = drift.medianWow - 1;
+  const short = nz <= 3 ? 1 : 0;
 
-  return {
-    x: [
-      lc,
-      favr * 10,
-      sess / 10,
-      sEff * 10,
-      Math.log(Math.max(base, 1)) / 5,
-      nzIdx.length / 14,
-      g.days_since_release >= 60 ? 1 : 0,
-      spike,
-      ratio7,
-      slopeRecent * 10,
-      0, // driftEst, filled in by the caller (same for the whole snapshot)
-      0, // logStrong, filled in by the caller
-      cons,
-      s3 * 10,
-    ],
-    sEff,
-    nz: nzIdx.length,
-    age: g.days_since_release,
+  const raw: number[] = [
+    shrunk,
+    reach,
+    fav,
+    session,
+    upFraction,
+    Math.log(Math.max(g.days_since_release, 1)),
+    g.days_since_release >= 60 ? 1 : 0,
     spike,
-  };
+    drift.medianWow,
+    drift.risingShare,
+    shrunk * driftCentred,
+    short * driftCentred,
+  ];
+
+  let logit = MODEL.intercept;
+  for (let i = 0; i < raw.length; i++) {
+    const f = MODEL.features[i];
+    logit += f.weight * ((raw[i] - f.mean) / f.sd);
+  }
+  const probability = 1 / (1 + Math.exp(-clamp(logit, -30, 30)));
+  return { id: g.id, probability, sustainedSlope: sustained, nonzeroDays: nz };
 }
 
-function sigmoid(z: number): number {
-  if (z > 30) return 1;
-  if (z < -30) return 0;
-  return 1 / (1 + Math.exp(-z));
+function rankSnapshot(snapshot: { games: Game[] }): string[] {
+  const games = snapshot.games ?? [];
+  const drift = weekDrift(games);
+  const eligible = games.filter((g) => g.visits < ELIGIBLE_VISITS);
+  const scored = eligible.map((g) => scoreGame(g, drift));
+
+  // A sustained grower: a full two weeks of history and a real slope.
+  const sustainedCount = scored.filter(
+    (s) => s.sustainedSlope > 0.08 && s.nonzeroDays >= 14,
+  ).length;
+
+  // Dead week: the platform is shrinking, barely anyone is still rising,
+  // and almost nothing is growing steadily. Only an empty list scores.
+  if (
+    drift.medianWow < DEAD_MEDIAN_WOW &&
+    drift.risingShare < DEAD_RISING_SHARE &&
+    sustainedCount <= DEAD_SUSTAINED_MAX
+  ) {
+    return [];
+  }
+
+  // Rank by probability, ties broken by id so the output is deterministic.
+  scored.sort((a, b) => b.probability - a.probability || (a.id < b.id ? -1 : 1));
+  const expected = scored.reduce((sum, s) => sum + s.probability, 0);
+  const count = clamp(roundHalfEven(expected * EXPECTED_COUNT_SCALE), 0, MAX_PICKS);
+  const picks: string[] = [];
+  for (let i = 0; i < count; i++) {
+    if (scored[i].probability >= PICK_FLOOR) picks.push(scored[i].id);
+  }
+  return picks;
+}
+
+function discoverCase(inputDir: string, arg: string | undefined): { id: string; inputPath: string } {
+  if (arg) {
+    if (arg.endsWith(".in")) {
+      const base = basename(arg);
+      return { id: base.slice(0, -3), inputPath: arg };
+    }
+    return { id: arg, inputPath: join(inputDir, `${arg}.in`) };
+  }
+  const files = readdirSync(inputDir)
+    .filter((f) => f.endsWith(".in"))
+    .sort();
+  if (files.length === 0) throw new Error(`no .in file in ${inputDir}`);
+  const file = files[0];
+  return { id: file.slice(0, -3), inputPath: join(inputDir, file) };
 }
 
 function main(): void {
-  const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-  let inputPath = "";
-  let caseId = "";
-  let outputPath = "";
-
-  const arg = process.argv[2];
-  if (arg) {
-    if (arg.endsWith(".in") && fs.existsSync(arg)) {
-      inputPath = arg;
-      caseId = path.basename(arg, ".in");
-    } else if (/^[A-Za-z0-9_-]+$/.test(arg)) {
-      caseId = arg;
-      inputPath = path.join(inputDir, `${caseId}.in`);
-    }
-  }
-  if (!inputPath) {
-    const files = fs
-      .readdirSync(inputDir)
-      .filter((f) => f.endsWith(".in"))
-      .sort();
-    if (files.length === 0) {
-      throw new Error(`no .in file found in ${inputDir}`);
-    }
-    inputPath = path.join(inputDir, files[0]);
-    caseId = path.basename(files[0], ".in");
-  }
-  if (process.argv[3]) {
-    outputPath = process.argv[3];
-  } else {
-    outputPath = path.join(outputDir, `${caseId}.out`);
-  }
-
-  const snap = JSON.parse(fs.readFileSync(inputPath, "utf8")) as {
-    games: Game[];
-  };
-  const games = snap.games || [];
-
-  // --- week-level signals from the established games (>= 25k visits) ---
-  const established = games.filter((g) => g.visits >= ELIGIBLE_MAX);
-  const weekSum = (g: Game, from: number, to: number) => {
-    let s = 0;
-    for (let i = from; i < to && i < g.daily_visits.length; i++) s += g.daily_visits[i];
-    return s;
-  };
-  let t0 = 0;
-  let t1 = 0;
-  const ratios: number[] = [];
-  let rising = 0;
-  for (const g of established) {
-    const a = weekSum(g, 0, 7);
-    const b = weekSum(g, 7, 14);
-    t0 += a;
-    t1 += b;
-    ratios.push(b / Math.max(a, 1));
-    if (b > a) rising++;
-  }
-  const driftEst = t1 / Math.max(t0, 1);
-  const medRatio = ratios.length > 0 ? upperMedian(ratios) : 1;
-  const fracUp = established.length > 0 ? rising / established.length : 0;
-
-  // --- per-game probabilities ---
-  const eligible = games.filter((g) => g.visits < ELIGIBLE_MAX);
-  const feats = eligible.map((g) => ({ id: g.id, f: gameFeatures(g) }));
-  const strong = feats.filter(
-    (e) => e.f.sEff >= 0.12 && e.f.nz >= 5 && e.f.age < 60 && e.f.spike < 1,
-  ).length;
-  const logStrong = Math.log1p(strong);
-
-  const scored = feats.map((e) => {
-    e.f.x[10] = driftEst;
-    e.f.x[11] = logStrong;
-    let z = W[0];
-    for (let j = 0; j < e.f.x.length; j++) {
-      z += W[j + 1] * ((e.f.x[j] - MU[j]) / SD[j]);
-    }
-    return { id: e.id, p: sigmoid(z) };
-  });
-  scored.sort((a, b) => (b.p - a.p) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-
-  // --- a week where nothing breaks out: answer empty ---
-  // The platform is shrinking (established games' median week-over-week
-  // ratio under 0.90, under a fifth still rising) and almost no game is a
-  // sustained grower. Only applied to full-size snapshots.
-  let ranked: string[] = [];
-  const noBreakoutWeek =
-    eligible.length >= 50 &&
-    medRatio < 0.9 &&
-    fracUp < 0.21 &&
-    strong < 3;
-  if (!noBreakoutWeek) {
-    const sumP = scored.reduce((a, s) => a + s.p, 0);
-    const k = Math.max(1, Math.min(10, Math.round(sumP)));
-    ranked = scored
-      .filter((s) => s.p >= PICK_FLOOR)
-      .slice(0, k)
-      .map((s) => s.id);
-  }
-
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, JSON.stringify({ ranked }) + "\n", "utf8");
+  const inputDir = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  const { id, inputPath } = discoverCase(inputDir, process.argv[2]);
+  const text = readFileSync(inputPath, "utf8");
+  const snapshot = JSON.parse(text) as { games: Game[] };
+  const ranked = rankSnapshot(snapshot);
+  if (!existsSync(outputDir)) mkdirSync(outputDir, { recursive: true });
+  writeFileSync(join(outputDir, `${id}.out`), JSON.stringify({ ranked }) + "\n", "utf8");
 }
 
 main();
