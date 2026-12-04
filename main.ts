@@ -20,7 +20,7 @@
 //     rising and almost no game is a sustained grower, the answer is the
 //     empty list: on a week where nothing breaks out only an empty list
 //     scores.
-// The list length adapts to the week: it is roughly the expected number of
+// The list length adapts to the week: it is the expected number of
 // breakouts (the sum of the per-game probabilities), capped at 10, so a
 // quiet week emits a short list and a viral week a full one.
 
@@ -41,15 +41,15 @@ type Game = {
 // slopeRecent, driftEst, logStrong, cons, s3. Binary features (age60,
 // spike) are used raw; the rest are standardised with MU / SD below.
 const W = [
-  -4.5444, 0.8374, 0.3432, 0.307, 0.2473, 0.5592, 0.2323, -1.1151, -0.1993,
-  -0.1421, -0.1694, 0.1, 0.4681, 0.2411, -0.0439,
+  -4.5433, 0.8565, 0.3367, 0.3154, 0.2433, 0.5307, 0.2006, -1.1099, -0.2046,
+  -0.162, -0.1154, 0.0886, 0.4616, 0.2213, -0.0244,
 ];
 const MU = [
-  -2.0229, 0.5233, 1.3718, 0.2497, 0.9222, 0.8523, 0.0, 0.0, 1.0823, 0.0256,
+  -2.0177, 0.5233, 1.3718, 0.2562, 0.9222, 0.8523, 0.0, 0.0, 1.0823, 0.0256,
   1.0857, 1.4524, 0.4476, 0.1058,
 ];
 const SD = [
-  1.6454, 0.2932, 0.7252, 0.6339, 0.3073, 0.2877, 1.0, 1.0, 1.9301, 1.4161,
+  1.6292, 0.2932, 0.7252, 0.6223, 0.3073, 0.2877, 1.0, 1.0, 1.9301, 1.4161,
   0.1607, 1.4262, 0.1574, 2.9968,
 ];
 
@@ -132,15 +132,15 @@ function gameFeatures(g: Game): Feats {
     slopeRecent = theilSen(rzIdx, rzVal.map((v) => Math.log(v)));
   }
   // Effective growth rate: new launches have too little history to trust a
-  // raw slope, so shrink theirs toward a typical launch rate; established
-  // games must be growing both overall and recently.
+  // raw slope, so shrink theirs toward a typical launch rate (and cap it);
+  // established games must be growing both overall and recently.
   let sEff: number;
   if (nzIdx.length === 1) {
     sEff = 0.15;
   } else if (nzIdx.length <= 3) {
-    sEff = 0.3 * Math.max(slope, 0) + 0.7 * 0.12;
+    sEff = Math.min(0.2 * Math.max(slope, 0) + 0.8 * 0.12, 0.18);
   } else if (nzIdx.length < 7) {
-    sEff = slope;
+    sEff = 0.7 * slope + 0.3 * 0.12;
   } else {
     sEff = Math.min(slope, slopeRecent);
   }
@@ -307,7 +307,7 @@ function main(): void {
     strong < 3;
   if (!noBreakoutWeek) {
     const sumP = scored.reduce((a, s) => a + s.p, 0);
-    const k = Math.max(2, Math.min(10, Math.round(sumP * 1.2)));
+    const k = Math.max(1, Math.min(10, Math.round(sumP)));
     ranked = scored
       .filter((s) => s.p >= PICK_FLOOR)
       .slice(0, k)

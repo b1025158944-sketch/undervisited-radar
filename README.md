@@ -64,10 +64,10 @@ Two week-level rules sit on top, measured on the established games
   fifth of them still rising — and almost no game is a sustained grower,
   the list is empty. On a week where nothing broke out only an empty list
   scores, and the practice no-breakout weeks all show this signature.
-- **The list length adapts to the week.** It is roughly the expected
-  number of breakouts (the sum of the per-game probabilities, times 1.2),
-  capped at 10 and floored at 2: a quiet week gets a short list, a viral
-  week a full one. Extra picks past the number of breakouts only dilute
+- **The list length adapts to the week.** It is the expected number of
+  breakouts (the sum of the per-game probabilities), capped at 10 and
+  floored at 1: a quiet week gets a short list, a viral week a full one.
+  Extra picks past the number of breakouts only dilute
   the score, so the list stops where the probabilities run out (below 0.08
   nothing is picked).
 
